@@ -96,7 +96,7 @@ class Scripts(Provider):
         super().__init__(ctx)
         self.items: list[dict] = []
         self.lists: list[dict] = []
-        self.pending_args: dict[str, tuple] = {}
+        self.pending_args: dict[tuple, tuple] = {}
         self.pending_confirmations: dict[str, tuple] = {}
         self.confirmed_lists: dict[str, tuple] = {}
         self._confirm_lock = threading.Lock()
@@ -162,13 +162,17 @@ class Scripts(Provider):
     def list_prefixes(self) -> dict[str, dict]:
         return {l["_prefix"]: l for l in self.lists if l["_prefix"]}
 
+    @staticmethod
+    def reference(it):
+        return {"id": it["id"], "version": ":".join(map(str, it["_identity"]))}
+
     def list_search(self, script: dict, q: str) -> list[dict]:
         current = self._current(script)
         if current is None or current["_mode"] != "list" or script.get("_identity", current["_identity"]) != current["_identity"]:
             return []
         script = current
         if not self._list_allowed(script):
-            return [dict(script, arg=None, score=1000,
+            return [dict(script, arg=None, score=1000, _list_query=q,
                          subtitle="Confirm this script before searching it")]
         try:
             code, stdout, _ = util.communicate([script["_path"], q], timeout=5, cwd=script["_dir"], max_output=MAX_OUTPUT)
@@ -199,7 +203,7 @@ class Scripts(Provider):
         return [action("default", "Run", "󰘳"), action("edit", "Edit script", "󰏫", "ctrl+e"),
                 action("folder", "Open commands folder", "󰉋", "ctrl+o")]
 
-    def run(self, it, aid, arg):
+    def run(self, it, aid, arg, prompt=None):
         if "_row_action" in it:
             current = self._current(it)
             if current is None or current["_mode"] != "list" or current["_identity"] != it["_identity"] or not self._list_allowed(current):
@@ -226,34 +230,37 @@ class Scripts(Provider):
                 return self._confirmation(it, [])
             return self._execute(it, [])
         # Collect the arguments one prompt at a time.
-        key = (it["id"], it.get("_selection"))
-        with self._confirm_lock:
-            identity, args = self.pending_args.pop(key, (it["_identity"], []))
-        if identity != it["_identity"]:
-            return [toast("The script changed; select it again", True)]
-        if len(args) > len(it["_args"]) or (arg is not None and
-                                           (not isinstance(arg, str) or "\x00" in arg or len(arg) > 4096)):
-            return [toast("Invalid script arguments; select the script again", True)]
-        if it["_args"]:
-            if arg is not None:
-                args = args + [arg]
-            spec = it["_args"]
-            while len(args) < len(spec) and spec[len(args)].get("optional") and arg is None:
-                args.append("")
-            if len(args) < len(spec):
-                with self._confirm_lock:
-                    self.pending_args[key] = (it["_identity"], args)
-                nxt = spec[len(args)]
-                return [{"type": "arg", "item": it["id"], "action": aid, "title": it["title"],
-                         "placeholder": nxt.get("placeholder") or f"Argument {len(args) + 1}"}]
-            if len(args) != len(spec):
-                return [toast("The script's arguments changed; select it again", True)]
-            missing = next((i for i, a in enumerate(args) if not a and not spec[i].get("optional")), None)
-            if missing is not None:
-                return [toast(f"{it['title']} needs {spec[missing].get('placeholder', 'an argument')}", True)]
+        args = []
+        spec = it["_args"]
+        if spec:
+            key = (it["id"], it.get("_selection"))
+            with self._confirm_lock:
+                if prompt is not None or arg is not None:
+                    pending = self.pending_args.get(key)
+                    if not pending or pending[:2] != (it["_identity"], prompt):
+                        return []
+                    args = pending[2]
+                    if not isinstance(arg, str) or "\x00" in arg or len(arg) > 4096:
+                        return [toast("Invalid script argument", True)]
+                    if not arg and not spec[len(args)].get("optional"):
+                        return [toast(f"{it['title']} needs {spec[len(args)].get('placeholder', 'an argument')}", True)]
+                    args = args + [arg]
+                    del self.pending_args[key]
+                if len(args) < len(spec):
+                    token = secrets.token_urlsafe(24)
+                    self.pending_args[key] = (it["_identity"], token, args)
+                    label = spec[len(args)].get("placeholder") or f"Argument {len(args) + 1}"
+                    return [{"type": "arg", "item": it["id"], "action": aid, "title": it["title"],
+                             "placeholder": label, "prompt": token}]
         if it.get("_confirm"):
             return self._confirmation(it, args)
-        return self._execute(it, args)
+        try:
+            steps = self._execute(it, args)
+        except util.ActionUnavailable as e:
+            steps = [toast(str(e), True)]
+        if spec and all(step["type"] == "toast" for step in steps):
+            return [{"type": "arg-done"}] + steps
+        return steps
 
     def _confirmation(self, it, args):
         now = time.monotonic()
@@ -290,12 +297,19 @@ class Scripts(Provider):
 
     def _execute(self, it, args):
         if it.get("_mode") == "list":
+            prefix = it.get("_prefix", "")
+            if not prefix:
+                return [toast("Give this list script a launcher prefix before searching it", True)]
+            query = prefix + " " + it.get("_list_query", "")
+            target, _ = self.ctx.scope(query)
+            if not isinstance(target, tuple) or target[1]["id"] != it["id"]:
+                return [toast(f"Prefix “{prefix}” does not select this script. Choose a unique prefix.", True)]
             if it.get("_confirm"):
                 with self._confirm_lock:
                     now = time.monotonic()
                     self.confirmed_lists = {k: v for k, v in self.confirmed_lists.items() if v[1] > now}
                     self.confirmed_lists[it["_path"]] = (it["_identity"], now + CONFIRM_FOR)
-            return [{"type": "query", "q": (it["_prefix"] + " ") if it["_prefix"] else ""}]
+            return [{"type": "query", "q": query, "listScript": self.reference(it)}]
         argv = [it["_path"]] + args
         mode = it.get("_mode", "silent")
         if mode == "silent":

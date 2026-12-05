@@ -23,29 +23,29 @@ class Shell(Provider):
         if not q:
             return [item("shell", "hint", "Type a command to run", icon="󰆍", accessory="Shell",
                          recordable=False, score=1, _hint=True)]
-        mode = self.settings.get("shell.mode", "terminal")
+        mode = "background" if self.settings.get("shell.mode") == "background" else "terminal"
         return [item("shell", "run", q, subtitle="Run in a terminal" if mode == "terminal" else "Run in the background",
-                     icon="󰆍", accessory="Shell", recordable=False, score=990, _cmd=q)]
+                     icon="󰆍", accessory="Shell", recordable=False, score=990, _cmd=q, _mode=mode)]
 
     def actions(self, it):
         if it.get("_hint"):
             return []
-        return [action("default", "Run", "󰆍"),
-                action("terminal" if self.settings.get("shell.mode") != "terminal" else "background",
-                       "Run in a terminal" if self.settings.get("shell.mode") != "terminal" else "Run in the background",
-                       "󰆍", "ctrl+enter"),
+        primary = it.get("_mode", "terminal")
+        alternate = "background" if primary == "terminal" else "terminal"
+        labels = {"terminal": "Run in a terminal", "background": "Run in the background"}
+        return [dict(action(primary, labels[primary], "󰆍"), primary=True),
+                action(alternate, labels[alternate], "󰆍", "ctrl+enter"),
                 action("output", "Run and show the output here", "󰈙", "ctrl+o")]
 
     def run(self, it, aid, arg):
         if it.get("_hint") or aid not in ("default", "output", "terminal", "background"):
             return []
         cmd = it["_cmd"]
-        mode = self.settings.get("shell.mode", "terminal")
         if aid == "output":
             ok, out = util.run_ok(["bash", "-lc", "--", cmd], timeout=15)
             return [detail(cmd, out or ("(no output)" if ok else "(failed)"), icon="󰆍",
                            actions=[action("copy", "Copy output", "󰆏", "ctrl+c")])]
-        if aid == "terminal" or (aid == "default" and mode == "terminal"):
+        if aid == "terminal" or (aid == "default" and it.get("_mode", "terminal") == "terminal"):
             # Keep the window open afterwards so the output can be read.
             # A new line, not "; ": a command ending in "&" or a "# comment" still gets the pause.
             util.terminal(["bash", "-lc", "--", cmd + '\necho; read -rsn1 -p "Press any key to close…"'],

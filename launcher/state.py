@@ -103,7 +103,7 @@ class History:
             b += 150.0
         return b
 
-    def recent(self, limit: int = 8) -> list[dict]:
+    def recent(self, limit: int | None = 8) -> list[dict]:
         now = time.time()
         with self._lock:
             ranked = sorted(self.entries.values(), key=lambda e: self._decayed(e, now), reverse=True)

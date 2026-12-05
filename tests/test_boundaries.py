@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import runpy
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -15,7 +16,7 @@ import xml.etree.ElementTree as ET
 
 from launcher import clipboard_offer, util
 from launcher.providers import item
-from launcher.providers import apps, calc, files, knowledge, omarchy, onepassword, scripts, system, text, web
+from launcher.providers import apps, calc, files, knowledge, omarchy, onepassword, plugins, scripts, system, text, web
 from launcher.server import Server
 from launcher.settings import Settings
 from launcher.state import History
@@ -137,6 +138,58 @@ class BoundariesTest(unittest.TestCase):
             self.assertEqual(files.Files(self.ctx)._fd("lines"), [str(special)])
             self.assertIn("--print0", run.call_args.args[0])
 
+    def test_file_actions_distinguish_raw_bytes_from_a_unicode_replacement_character(self):
+        raw = os.fsencode(self.root) + b"/fixture-\xff"
+        with open(raw, "wb") as stream:
+            stream.write(b"raw name")
+        other = self.root / "fixture-\ufffd"
+        other.write_bytes(b"UTF-8 name")
+        payload = raw + b"\0" + os.fsencode(other) + b"\0"
+        cmd = [sys.executable, "-c", f"import sys; sys.stdout.buffer.write({payload!r})"]
+        rc, names, err = util.communicate(cmd, timeout=2, filesystem_stdout=True)
+        provider = files.Files(self.ctx)
+        self.settings.set_many({"files.roots": [str(self.root)]})
+        with mock.patch.object(util, "have", return_value=True), \
+                mock.patch.object(util, "communicate", return_value=(rc, names, err)) as run:
+            found = provider._fd("fixture")
+            self.assertTrue(run.call_args.kwargs["filesystem_stdout"])
+        self.assertEqual([os.fsencode(p) for p in found], [raw, os.fsencode(other)])
+        rows = [provider._item(p) for p in found]
+        self.assertNotEqual(rows[0]["id"], rows[1]["id"])
+        self.assertEqual(rows[0]["title"], r"fixture-\xff")
+        for row in rows:
+            row["id"].encode("utf-8")
+        self.assertEqual(os.fsencode(provider.resolve(rows[0]["id"])["_path"]), raw)
+        uri = Path(os.fsdecode(raw)).as_uri()
+        if shutil.which("gio"):
+            self.assertEqual(subprocess.check_output(["gio", "cat", uri], timeout=2), b"raw name")
+        with mock.patch.object(util, "have", return_value=True), mock.patch.object(util, "app") as app, \
+                mock.patch.object(util, "editor") as editor, mock.patch.object(util, "copy") as copy:
+            provider.run(rows[0], "default", None)
+            app.assert_called_once_with(["gio", "open", uri])
+            self.assertNotIn("editor", [a["id"] for a in provider.actions(rows[0])])
+            self.assertTrue(provider.run(rows[0], "editor", None)[0]["error"])
+            editor.assert_not_called()
+            provider.run(rows[0], "copy-path", None)
+            copy.assert_called_once_with(uri)
+        raw_dir = raw + b"-dir"
+        os.mkdir(raw_dir)
+        folder = provider._item(os.fsdecode(raw_dir))
+        with mock.patch.object(util, "have", return_value=True), mock.patch.object(util, "app") as app, \
+                mock.patch.object(util, "terminal") as terminal:
+            provider.run(folder, "reveal", None)
+            app.assert_called_once_with(["gio", "open", Path(os.fsdecode(raw_dir)).as_uri()])
+            self.assertNotIn("terminal", [a["id"] for a in provider.actions(folder)])
+            self.assertTrue(provider.run(folder, "terminal", None)[0]["error"])
+            terminal.assert_not_called()
+        bookmark = self.root / "recent.xbel"
+        root = ET.Element("xbel")
+        for path in found:
+            ET.SubElement(root, "bookmark", href=Path(path).as_uri())
+        ET.ElementTree(root).write(bookmark, encoding="utf-8")
+        with mock.patch.object(files, "RECENT_XBEL", bookmark):
+            self.assertEqual(set(map(os.fsencode, files.recent_files())), {raw, os.fsencode(other)})
+
     def make_script(self, mode, confirmation):
         path = self.root / "report"
         path.write_text(f"#!/bin/sh\n# @launcher.title Report\n# @launcher.mode {mode}\n"
@@ -162,9 +215,75 @@ class BoundariesTest(unittest.TestCase):
             self.assertIn("Confirm", provider.list_search(stale, "report")[0]["subtitle"])
             run.assert_not_called()
             form = provider.run(stale, "default", None)[0]["form"]
+            self.ctx.scope.return_value = (("script", stale), "")
             provider.submit(form["id"], {})
             self.assertEqual(provider.list_search(stale, "report")[0]["title"], "Report")
             self.assertEqual(run.call_args.kwargs["max_output"], scripts.MAX_OUTPUT)
+
+    def test_list_confirmation_does_not_run_another_source_on_prefix_conflict(self):
+        server, _ = self.server()
+        provider = server.by_id["scripts"]
+        row = self.make_script("list", "true")
+        with mock.patch.object(util, "communicate") as run:
+            selected = provider.list_search(row, "Quarterly Results")[0]
+            fid = provider.run(selected, "default", None)[0]["form"]["id"]
+            self.settings.set_many({"sources.shell.prefix": "report"})
+            server.providers = [server.by_id["shell"], provider]
+            result = provider.submit(fid, {})
+            self.assertTrue(result[0]["error"])
+            self.assertIn("unique prefix", result[0]["text"])
+            self.assertFalse(provider.confirmed_lists)
+            run.assert_not_called()
+
+    def test_list_resume_rechecks_scope_after_confirmation_and_on_refresh(self):
+        server, out = self.server()
+        provider = server.by_id["scripts"]
+        row = self.make_script("list", "true")
+        with open(row["_path"], "a", encoding="utf-8") as f:
+            f.write("# @launcher.prefix report\n")
+        with mock.patch.object(scripts, "script_dirs", return_value=[self.root]):
+            provider.refresh()
+        chosen = provider.list_search(provider.lists[0], "Quarterly Results")[0]
+        fid = provider.run(chosen, "default", None)[0]["form"]["id"]
+        resume = provider.submit(fid, {})[0]
+        with mock.patch.object(server, "_scoped") as scoped:
+            server.handle({"op": "query", "seq": 10, "q": resume["q"], "listScript": resume["listScript"]})
+            self.assertEqual(scoped.call_args.args[2][1]["id"], row["id"])
+            scoped.reset_mock()
+            self.settings.set_many({"sources.shell.prefix": "report"})
+            server.query(10, "", rerun=True)
+            server.handle({"op": "query", "seq": 11, "q": resume["q"], "listScript": resume["listScript"]})
+            scoped.assert_not_called()
+            for line in out.getvalue().splitlines()[-2:]:
+                reply = json.loads(line)
+                self.assertEqual(reply["items"], [])
+                self.assertIn("prefix changed", reply["error"])
+
+    def test_script_argument_requests_consume_only_the_matching_prompt(self):
+        server, out = self.server()
+        row = self.make_script("silent", "false")
+        with open(row["_path"], "a", encoding="utf-8") as f:
+            f.write('# @launcher.argument1 {"placeholder": "First"}\n'
+                    '# @launcher.argument2 {"placeholder": "Second"}\n')
+        provider = server.by_id["scripts"]
+        with mock.patch.object(scripts, "script_dirs", return_value=[self.root]):
+            provider.refresh()
+        shown = server.remember(provider.items)[0]
+        selection = shown["_selection"]
+
+        def run(value=None, prompt=None):
+            server.run(shown["id"], "default", value, selection, prompt=prompt)
+            return json.loads(out.getvalue().splitlines()[-1])["steps"]
+
+        with mock.patch.object(util, "spawn") as spawn:
+            first = run()[0]
+            second = run("one", first["prompt"])[0]
+            self.assertEqual(second["placeholder"], "Second")
+            self.assertEqual(run("one", first["prompt"]), [])
+            spawn.assert_not_called()
+            self.assertEqual(run("two", second["prompt"])[0]["type"], "close")
+            self.assertEqual(run("two", second["prompt"]), [])
+            spawn.assert_called_once_with([row["_path"], "one", "two"], cwd=self.root)
 
     def test_child_output_limits_both_streams(self):
         cmd = [sys.executable, "-c", "import sys; print('a' * 30); print('b' * 30, file=sys.stderr)"]
@@ -408,6 +527,82 @@ class BoundariesTest(unittest.TestCase):
         self.assertFalse(self.settings.source("shell")["enabled"])
         self.assertNotIn("missing", self.settings.get("sources"))
 
+    def test_settings_saves_only_changed_fields_and_reports_same_field_conflicts(self):
+        server, out = self.server()
+        self.settings.set_many({"general.width": 1100, "general.fallbacks": ["files"]})
+        server.submit("settings", {"general.rows": 10, "_original": {"general.rows": 9}})
+        self.assertEqual(self.settings.get("general.rows"), 10)
+        self.assertEqual(self.settings.get("general.width"), 1100)
+        self.assertEqual(self.settings.get("general.fallbacks"), ["files"])
+        server.submit("settings", {"general.rows": 12, "_original": {"general.rows": 9}})
+        self.assertEqual(self.settings.get("general.rows"), 10)
+        self.assertTrue(json.loads(out.getvalue().splitlines()[-1])["steps"][0]["error"])
+        self.settings.set_many({"sources.shell.prefix": "command"})
+        server.submit("sources", {"sources.shell.prefix": "exec", "_original": {"sources.shell.prefix": ">"}})
+        self.assertEqual(self.settings.source("shell")["prefix"], "command")
+
+    def test_settings_preserve_an_edit_made_during_the_save(self):
+        server, out = self.server()
+        self.settings.set_many({"general.rows": 8})
+        competing = {"general": {"rows": 12}}
+
+        def write(path, data, **kwargs):
+            path.write_text(json.dumps(competing))
+            util.write_private_json(path, data, **kwargs)
+
+        with mock.patch("launcher.settings.write_private_json", side_effect=write):
+            server.submit("settings", {"general.rows": 10, "_original": {"general.rows": 8}})
+        self.assertEqual(json.loads(self.settings.path.read_text()), competing)
+        self.assertTrue(json.loads(out.getvalue().splitlines()[-1])["steps"][0]["error"])
+
+    def test_projects_respect_new_roots_and_run_the_displayed_primary(self):
+        server, out = self.server()
+        projects = server.by_id["projects"]
+        old, new = self.root / "Old project", self.root / "New project"
+        for folder in (old, new):
+            folder.mkdir()
+        self.settings.set_many({"projects.roots": [str(old)]})
+        selected = projects.browse()[0]
+        self.assertEqual(selected["_path"], str(old))
+        token = server.remember([selected])[0]["_selection"]
+        server.actions(1, selected["id"], token)
+        primary = json.loads(out.getvalue().splitlines()[-1])["actions"][0]
+        self.assertEqual((primary["id"], primary["title"], primary["primary"]), ("terminal", "Open terminal here", True))
+        self.settings.set_many({"projects.open": "editor"})
+        with mock.patch.object(util, "terminal") as terminal, mock.patch.object(util, "editor") as editor:
+            server.run(selected["id"], primary["id"], None, token)
+            terminal.assert_called_once_with(cwd=str(old))
+            editor.assert_not_called()
+        self.settings.set_many({"projects.roots": [str(new)]})
+        self.assertEqual([it["_path"] for it in projects.browse()], [str(new)])
+        self.assertIsNone(server.find(selected["id"], token))
+
+    def test_project_rescan_runs_in_the_search_worker(self):
+        server, out = self.server()
+        projects = server.by_id["projects"]
+        new = self.root / "New project"
+        new.mkdir()
+        self.settings.set_many({"projects.roots": [str(new)]})
+        with mock.patch.object(server, "_schedule") as schedule, \
+                mock.patch.object(projects, "refresh", wraps=projects.refresh) as refresh:
+            server.query(1, "pj ")
+            refresh.assert_not_called()
+            self.assertEqual(schedule.call_args.args[0], "projects")
+            schedule.call_args.args[2]()
+            refresh.assert_called_once()
+            self.assertEqual(json.loads(out.getvalue().splitlines()[-1])["items"][0]["title"], "New project")
+
+    def test_recent_skips_unavailable_rows_before_applying_the_limit(self):
+        server, _ = self.server()
+        projects = server.by_id["projects"]
+        live = item("projects", "live", "Live", _path=str(self.root))
+        projects.items = [live]
+        self.history.record(live)
+        for n in range(13):
+            self.history.record(item("projects", f"removed-{n}", "Removed"))
+        with mock.patch.object(server, "suggestions", return_value=[]):
+            self.assertEqual([(r["id"], r["section"]) for r in server.home()], [(live["id"], "Recent")])
+
     def test_disabled_chat_and_missing_helper_fail_without_side_effects(self):
         server, out = self.server()
         self.settings.set_many({"sources.claude.enabled": False})
@@ -433,6 +628,50 @@ class BoundariesTest(unittest.TestCase):
                 provider._copy(row, "password")
                 copy.assert_not_called()
                 self.assertNotIn("private fixture", str(notify.call_args))
+
+    def test_onepassword_passes_configured_clipboard_expiry(self):
+        provider = onepassword.OnePassword(self.ctx)
+        row = {"_uid": "fixture", "_account": "", "title": "Example"}
+        response = subprocess.CompletedProcess([], 0, "123456\n", "")
+        with mock.patch.object(onepassword.time, "sleep"), mock.patch.object(onepassword, "op_run", return_value=response), \
+                mock.patch.object(util, "copy") as copy, mock.patch.object(util, "notify"):
+            for seconds in (30, 0, 60):
+                self.settings.set_many({"onepassword.clearAfter": seconds})
+                provider._copy(row, "otp")
+                copy.assert_called_with("123456", sensitive=True, expires_in=seconds)
+
+    def test_onepassword_copies_only_an_unambiguous_builtin_credential(self):
+        provider = onepassword.OnePassword(self.ctx)
+        row = {"_uid": "fixture", "_account": "", "title": "Example", "_category": "DATABASE"}
+        password = {"id": "password", "purpose": "PASSWORD", "type": "CONCEALED",
+                    "label": "renamed", "value": "fixture password"}
+        database = {key: value for key, value in password.items() if key != "purpose"}
+        pin = {"id": "custom", "type": "CONCEALED", "label": "password", "value": "fixture pin"}
+        other_section = dict(pin, id="password", section={"id": "custom section"})
+        with mock.patch.object(onepassword.time, "sleep"), mock.patch.object(onepassword, "op_run") as op, \
+                mock.patch.object(util, "copy") as copy, mock.patch.object(util, "notify"):
+            for fields, expected in ((password, True), (database, True), ([pin, password], True), (pin, False),
+                                     (other_section, False), ([password, password], False)):
+                op.return_value = subprocess.CompletedProcess([], 0, json.dumps(fields), "")
+                provider._copy(row, "password")
+                args = op.call_args.args[0]
+                self.assertIn("type=concealed", args)
+                if expected:
+                    copy.assert_called_once_with("fixture password", sensitive=True, expires_in=30)
+                else:
+                    copy.assert_not_called()
+                copy.reset_mock()
+            username = {"id": "username", "type": "STRING", "label": "Account label", "value": "fixture user"}
+            op.return_value = subprocess.CompletedProcess([], 0, json.dumps([username]), "")
+            provider._copy(row, "username")
+            copy.assert_called_once_with("fixture user", sensitive=True, expires_in=30)
+            copy.reset_mock()
+            provider._copy(dict(row, _category="SECURE_NOTE"), "username")
+            copy.assert_not_called()
+            identity = dict(username, section={"id": "internet"})
+            op.return_value = subprocess.CompletedProcess([], 0, json.dumps(identity), "")
+            provider._copy(dict(row, _category="IDENTITY"), "username")
+            copy.assert_called_once_with("fixture user", sensitive=True, expires_in=30)
 
     def test_expired_vault_cache_does_not_survive_a_failed_refresh(self):
         provider = onepassword.OnePassword(self.ctx)
@@ -742,7 +981,6 @@ class BoundariesTest(unittest.TestCase):
             onepassword.op_argv("bad\x00account", "whoami")
 
     def test_netwatch_filled_block_requires_installed_helper(self):
-        from launcher.providers import plugins
         provider = plugins.Plugins(self.ctx)
         with mock.patch.object(plugins, "installed", side_effect=lambda pid: pid == "jvdp.netwatch"), \
                 mock.patch.object(plugins.os.path, "exists", return_value=False):
@@ -751,6 +989,98 @@ class BoundariesTest(unittest.TestCase):
                 mock.patch.object(plugins.os.path, "exists", return_value=True):
             rows = provider.search("block example.com", False)
             self.assertTrue(any(r["id"] == "plugins:nw-block:filled" for r in rows))
+
+    def test_netwatch_rejects_line_breaks_before_url_paths(self):
+        provider = plugins.Plugins(self.ctx)
+        with mock.patch.object(util, "spawn") as spawn:
+            result = provider.run({"_run": "nw-block"}, "default", "https://example.test\n/path")
+            self.assertTrue(result[0]["error"])
+            spawn.assert_not_called()
+
+    def test_meeting_preview_binds_the_displayed_link_and_cannot_replay(self):
+        server, out = self.server()
+        start = plugins.time.time() + 120
+        event = {"id": "appointment", "title": "Design review", "start": start, "end": start + 3600,
+                 "url": "https://meeting.example.test/room"}
+        earlier = dict(event, id="other", title="Different meeting", start=start - 60,
+                       url="https://other.example.test/other")
+        ambiguous = dict(earlier, url="https://%65xample.test/room")
+
+        def result():
+            return json.loads(out.getvalue().splitlines()[-1])["steps"][0]
+
+        with mock.patch.object(plugins, "installed", side_effect=lambda name: name == "jvdp.clock"), \
+                mock.patch.object(plugins, "_events", return_value=[ambiguous, event]) as events, \
+                mock.patch.object(util, "open_target") as open_target:
+            provider = server.by_id["plugins"]
+            rows = {r["id"]: r for r in server.remember(provider.browse())}
+            agenda = rows["plugins:agenda"]
+            server.run(agenda["id"], "default", None, agenda["_selection"])
+            self.assertEqual(result()["actions"][0]["id"], "join")
+            server.run(agenda["id"], "join", None, agenda["_selection"])
+            preview = result()["form"]
+            self.assertTrue(preview["backToDetail"])
+            self.assertIn("Design review", preview["fields"][0]["label"])
+            self.assertEqual(preview["fields"][1]["label"], "Opens: meeting.example.test")
+            open_target.assert_not_called()
+            events.return_value = [earlier, event]
+            server.submit(preview["id"], {})
+            open_target.assert_called_once_with(event["url"])
+            server.submit(preview["id"], {})
+            self.assertTrue(result()["error"])
+            open_target.reset_mock()
+            direct = rows["plugins:join"]
+            server.run(direct["id"], "default", None, direct["_selection"])
+            preview = result()["form"]
+            self.assertNotIn("backToDetail", preview)
+            self.assertEqual(preview["fields"][1]["label"], "Opens: other.example.test")
+            events.return_value = [dict(earlier, url=event["url"]), event]
+            server.submit(preview["id"], {})
+            self.assertTrue(result()["error"])
+            open_target.assert_not_called()
+
+    def test_calendar_host_is_unambiguous_and_keeps_canonical_ip_literals(self):
+        for authority in ("%65xample.test", "127.1", "0x7f000001", "0177.0.0.1",
+                          "wrong.test@right.test", "[::1]unexpected", "[v1.future]"):
+            self.assertEqual(plugins.meeting_host(f"https://{authority}/meeting"), "", authority)
+        self.assertEqual(plugins.meeting_host("https://127.0.0.1:8080/meeting"), "127.0.0.1:8080")
+        self.assertEqual(plugins.meeting_host("https://[0:0::1]/meeting"), "[::1]")
+        self.assertEqual(plugins.meeting_host("https://xn--p1ai.example.test/meeting"), "xn--p1ai.example.test")
+
+    def test_stale_calendar_lookup_cannot_replace_a_new_preview(self):
+        provider = plugins.Plugins(self.ctx)
+        start = plugins.time.time() + 120
+        old = {"title": "Old", "start": start, "end": start + 3600, "url": "https://old.example.test/"}
+        new = dict(old, title="New", url="https://new.example.test/")
+        shown = []
+
+        def finish_old():
+            provider.leave_query()
+            with mock.patch.object(plugins, "upcoming_meetings", return_value=[new]):
+                shown.extend(provider.run({"_run": "join"}, "default", None))
+            return [old]
+
+        with mock.patch.object(plugins, "upcoming_meetings", side_effect=finish_old):
+            self.assertEqual(provider.run({"_run": "join"}, "default", None), [])
+        with mock.patch.object(plugins, "upcoming_meetings", return_value=[new]), \
+                mock.patch.object(plugins, "installed", return_value=True), \
+                mock.patch.object(util, "open_target") as open_target:
+            provider.submit(shown[0]["form"]["id"], {})
+            open_target.assert_called_once_with(new["url"])
+
+    def test_shell_activation_uses_the_displayed_mode_after_a_setting_change(self):
+        server, out = self.server()
+        provider = server.by_id["shell"]
+        row = server.remember(provider.search("printf fixture", True))[0]
+        server.actions(1, row["id"], row["_selection"])
+        actions = json.loads(out.getvalue().splitlines()[-1])["actions"]
+        self.assertEqual((actions[0]["id"], actions[0]["primary"]), ("terminal", True))
+        self.settings.set_many({"shell.mode": "background"})
+        with mock.patch.object(util, "terminal") as terminal, mock.patch.object(util, "spawn_shell") as background:
+            server.run(row["id"], actions[0]["id"], None, row["_selection"])
+            terminal.assert_called_once()
+            background.assert_not_called()
+        self.assertEqual(provider.actions(provider.search("printf fixture", True)[0])[0]["id"], "background")
 
     def test_qml_sources_are_valid_utf8(self):
         repo = Path(__file__).resolve().parents[1]

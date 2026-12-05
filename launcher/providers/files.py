@@ -43,6 +43,25 @@ def icon_for(path: str, is_dir: bool = False) -> str:
     return ICONS.get(EXT_KIND.get(ext, "file"), ICONS["file"])
 
 
+def _raw_name(path: str) -> bool:
+    return any("\udc80" <= char <= "\udcff" for char in path)
+
+
+def _display_path(path: str) -> str:
+    return os.fsencode(path).decode("utf-8", "backslashreplace") if _raw_name(path) else path
+
+
+def _open_file(path: str) -> None:
+    if _raw_name(path):
+        if not util.have("gio"):
+            raise util.ActionUnavailable("Opening this filename requires gio")
+        # Omarchy's app-launch transport expects UTF-8. GIO can decode the
+        # ASCII file URI back into the original path bytes on the other side.
+        util.app(["gio", "open", Path(path).as_uri()])
+    else:
+        util.open_target(path)
+
+
 def recent_files(limit: int = 60) -> list[str]:
     try:
         root = ET.fromstring(util.read_bounded(RECENT_XBEL))
@@ -56,7 +75,7 @@ def recent_files(limit: int = 60) -> list[str]:
             continue
         if url.scheme != "file" or url.netloc not in ("", "localhost") or not url.path.startswith("/"):
             continue
-        path = urllib.parse.unquote(url.path)
+        path = os.fsdecode(urllib.parse.unquote_to_bytes(url.path))
         if "\x00" in path:
             continue
         rows.append((bm.get("visited") or bm.get("modified") or "", path))
@@ -90,8 +109,12 @@ class Files(Provider):
     def _item(self, path: str, score: int = 0, recent: bool = False) -> dict:
         is_dir = os.path.isdir(path)
         name = os.path.basename(path.rstrip("/")) or path
-        return item("files", path, name, subtitle=util.tilde(os.path.dirname(path)),
-                    icon=icon_for(path, is_dir), accessory="Recent file" if recent else ("Folder" if is_dir else "File"),
+        raw = _raw_name(path)
+        label = "Recent file" if recent else ("Folder" if is_dir else "File")
+        # QML/JSON cannot round-trip arbitrary filesystem bytes as a string id.
+        return item("files", Path(path).as_uri() if raw else path, _display_path(name),
+                    subtitle=_display_path(util.tilde(os.path.dirname(path))),
+                    icon=icon_for(path, is_dir), accessory=label + (" · non-UTF-8 path" if raw else ""),
                     recordable=False, score=score, _path=path, _dir=is_dir)
 
     def search(self, q, scoped):
@@ -125,6 +148,8 @@ class Files(Provider):
         # Older versions recorded files. Rebuild the row from its absolute id;
         # never accept a separately stored path or action from history.
         path = item_id.partition(":")[2]
+        if path.startswith("file:///"):
+            path = os.fsdecode(urllib.parse.unquote_to_bytes(path.removeprefix("file://")))
         if os.path.isabs(path) and os.path.exists(path):
             return self._item(path)
         return None
@@ -149,17 +174,21 @@ class Files(Provider):
         argv += ["--", ".*".join(_regex_escape(w) for w in words) if len(words) > 1 else _regex_escape(q)]
         argv += roots
         try:
-            code, out, _ = util.communicate(argv, timeout=3, max_output=1_000_000)
+            code, out, _ = util.communicate(argv, timeout=3, max_output=1_000_000, filesystem_stdout=True)
         except (OSError, subprocess.SubprocessError):
             return []
         return [path for path in out.split("\0") if os.path.isabs(path)] if code == 0 else []
 
     def actions(self, it):
-        acts = [action("default", "Open", "󰏌"),
-                action("reveal", "Show in file manager", "󰉋", "ctrl+enter"),
-                action("terminal", "Open terminal here", "󰆍", "ctrl+t"),
-                action("editor", "Open in editor", "󰷈", "ctrl+e"),
-                action("copy-path", "Copy path", "󰆏", "ctrl+shift+c")]
+        path = it.get("_path", "")
+        folder = path if it.get("_dir") else os.path.dirname(path)
+        raw = _raw_name(path)
+        acts = [action("default", "Open", "󰏌"), action("reveal", "Show in file manager", "󰉋", "ctrl+enter")]
+        if not _raw_name(folder):
+            acts.append(action("terminal", "Open terminal here", "󰆍", "ctrl+t"))
+        if not raw:
+            acts.append(action("editor", "Open in editor", "󰷈", "ctrl+e"))
+        acts.append(action("copy-path", "Copy file URI" if raw else "Copy path", "󰆏", "ctrl+shift+c"))
         if not it.get("_dir"):
             acts.append(action("copy-file", "Copy file", "󰆏", "ctrl+c"))
         return acts
@@ -170,19 +199,24 @@ class Files(Provider):
             return [toast("That file is gone", True)]
         folder = path if it.get("_dir") else os.path.dirname(path)
         if aid == "reveal":
-            util.open_target(folder)
+            _open_file(folder)
         elif aid == "terminal":
+            if _raw_name(folder):
+                return [toast("Terminal launch needs a UTF-8 folder path", True)]
             util.terminal(cwd=folder)
         elif aid == "editor":
+            if _raw_name(path):
+                return [toast("Editor launch needs a UTF-8 path", True)]
             util.editor(path)
         elif aid == "copy-path":
-            util.copy(path)
-            return [toast("Copied " + util.tilde(path))]
+            raw = _raw_name(path)
+            util.copy(Path(path).as_uri() if raw else path)
+            return [toast("Copied file URI" if raw else "Copied " + util.tilde(path))]
         elif aid == "copy-file":
             util.copy_files([path])
             return [toast("Copied the file")]
         else:
-            util.open_target(path)
+            _open_file(path)
         return [close()]
 
 

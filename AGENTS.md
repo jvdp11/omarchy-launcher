@@ -13,6 +13,8 @@
 - Run the Python and offscreen QML tests from the README. Use a disposable home
   and fake providers for fixture tests and screenshots. Review the resulting
   diff for bugs and security issues separately from implementation.
+- For clipboard ownership changes, also run the private Wayland tests. Verify
+  that expiry survives backend death and that a replacement offer stays intact.
 - Before a Marketplace submission, run `omarchy plugin validate .`, check the
   current Marketplace submission requirements, and refresh `preview.png` when
   the UI changes materially. The automated baseline covers the public commit;

@@ -24,6 +24,14 @@ from .. import util
 
 CATEGORY_ICONS = {"LOGIN": "󰌆", "PASSWORD": "󰌆", "API_CREDENTIAL": "󰯄", "SSH_KEY": "󰣀", "SECURE_NOTE": "󰎞",
                   "CREDIT_CARD": "󰆛", "SERVER": "󰒋", "DATABASE": "󰆼", "IDENTITY": "󰀉"}
+# Some 1Password templates define these IDs without a purpose tag.
+# Values are the section ID (empty for the item's root fields).
+UNTAGGED_CREDENTIALS = {
+    "DATABASE": {"password": "", "username": ""},
+    "SERVER": {"password": "", "username": ""},
+    "API_CREDENTIAL": {"username": ""},
+    "IDENTITY": {"username": "internet"},
+}
 
 
 def op_run(argv: list[str], timeout: float) -> subprocess.CompletedProcess:
@@ -125,7 +133,7 @@ class OnePassword(Provider):
                 items.append(item("onepassword", r["id"], str(r.get("title") or "(untitled)"), subtitle=sub,
                                   icon=CATEGORY_ICONS.get(cat, "󰌆"), accessory="1Password", recordable=False,
                                   _keywords=[str(r.get("additional_information") or "")] + urls,
-                                  _uid=uid, _urls=urls, _account=account))
+                                  _uid=uid, _urls=urls, _account=account, _category=cat))
             self.items = items
             self.loaded_at = time.monotonic()
             self.error = ""
@@ -231,7 +239,7 @@ class OnePassword(Provider):
         if aid == "otp":
             args = ["item", "get", uid, "--otp"]
         elif aid == "username":
-            args = ["item", "get", uid, "--fields", "label=username", "--format", "json"]
+            args = ["item", "get", uid, "--fields", "type=string", "--format", "json"]
         else:
             args = ["item", "get", uid, "--fields", "type=concealed", "--reveal", "--format", "json"]
         try:
@@ -244,31 +252,44 @@ class OnePassword(Provider):
             return
         value = out.stdout.strip()
         if aid != "otp":
-            value = _field_value(value)
+            value = _field_value(value, aid, it.get("_category", ""))
         if not value:
             what = {"otp": "one-time code", "username": "username"}.get(aid, "password")
             util.notify("1Password", f"{it['title']} has no {what}", icon="1password")
             return
         if not self._active(it["_account"]):
             return
+        seconds = max(0, min(600, int(self.settings.get("onepassword.clearAfter", 30))))
         try:
-            util.copy(value, sensitive=True)
+            util.copy(value, sensitive=True, expires_in=seconds)
         except util.ActionUnavailable as e:
             util.notify("1Password", str(e), icon="1password")
             return
-        seconds = max(0, min(600, int(self.settings.get("onepassword.clearAfter", 30) or 0)))
-        util.clear_clipboard_after(seconds, value)
         what = {"otp": "One-time code", "username": "Username"}.get(aid, "Password")
-        util.notify(f"{what} copied", f"{it['title']}" + (f" · cleared in {seconds}s" if seconds else ""),
+        util.notify(f"{what} copied", f"{it['title']}" + (f" · expires in {seconds}s" if seconds else ""),
                     icon="1password")
 
 
-def _field_value(raw: str) -> str:
-    """op prints one field as an object, several as a list; take the first value."""
+def _field_value(raw: str, field: str, category: str) -> str:
+    """Use only the requested built-in field, never an arbitrary concealed field."""
     try:
         data = json.loads(raw)
     except (ValueError, RecursionError):
         return ""
-    if isinstance(data, list):
-        data = data[0] if data else {}
-    return data["value"] if isinstance(data, dict) and isinstance(data.get("value"), str) else ""
+    rows = data if isinstance(data, list) else [data]
+    expected_type = "CONCEALED" if field == "password" else "STRING"
+    untagged_section = UNTAGGED_CREDENTIALS.get(category, {}).get(field)
+    matches = []
+    for row in rows:
+        if not isinstance(row, dict) or row.get("id") != field or row.get("type") != expected_type:
+            continue
+        section = row.get("section")
+        if section is not None and not isinstance(section, dict):
+            continue
+        section_id = "" if section is None else section.get("id")
+        purpose = row.get("purpose")
+        if (purpose == field.upper() and section_id == "") or (
+                purpose is None and untagged_section is not None and section_id == untagged_section):
+            matches.append(row)
+    value = matches[0].get("value") if len(matches) == 1 else None
+    return value if isinstance(value, str) else ""

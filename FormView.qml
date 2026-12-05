@@ -104,7 +104,17 @@ Item {
 
   function submit() {
     if (!form || !launcher.opened || launcher.page !== "form" || launcher.submitting) return
-    if (!launcher.send({ op: "submit", form: form.id, values: values }))
+    var payload = values
+    if (isSettings || form.id === "sources") {
+      payload = { _original: {} }
+      for (var i = 0; i < fields.length; i++) {
+        var f = fields[i]
+        if (!f.key || !Object.prototype.hasOwnProperty.call(values, f.key) || values[f.key] === f.value) continue
+        payload[f.key] = values[f.key]
+        payload._original[f.key] = f.value
+      }
+    }
+    if (!launcher.send({ op: "submit", form: form.id, values: payload }))
       launcher.showToast("Launcher is reconnecting; try again", true)
   }
 
@@ -126,13 +136,15 @@ Item {
   // Keys every field shares; text fields pass the rest on to typing.
   function navKey(event, f, multiline) {
     var ctrl = event.modifiers & Qt.ControlModifier
+    var enter = event.key === Qt.Key_Return || event.key === Qt.Key_Enter
+    if (event.isAutoRepeat && ((enter && (!multiline || ctrl)) || (ctrl && event.key === Qt.Key_S))) return true
     if (event.key === Qt.Key_Escape) { launcher.back(); return true }
-    if (ctrl && (event.key === Qt.Key_S || event.key === Qt.Key_Return || event.key === Qt.Key_Enter)) { submit(); return true }
+    if (ctrl && (event.key === Qt.Key_S || enter)) { submit(); return true }
     if (backtab(event)) { move(-1); return true }
     if (event.key === Qt.Key_Tab) { move(1); return true }
     if (!multiline && event.key === Qt.Key_Down) { move(1); return true }
     if (!multiline && event.key === Qt.Key_Up) { move(-1); return true }
-    if (!multiline && (event.key === Qt.Key_Return || event.key === Qt.Key_Enter)) {
+    if (!multiline && enter) {
       if (f.type === "text" || f.type === "number") move(1)
       else activate(f)
       return true
@@ -264,7 +276,7 @@ Item {
             text: (fieldRow.f.label || "") + (fieldRow.f.hint ? "\n" + fieldRow.f.hint : "")
             color: view.launcher.foreground
             opacity: 0.6
-            wrapMode: Text.WordWrap
+            wrapMode: Text.Wrap
             font.family: view.launcher.fontFamily
             font.pixelSize: Style.font.bodySmall
           }

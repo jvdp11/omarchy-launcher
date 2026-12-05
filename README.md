@@ -28,7 +28,9 @@ with no pip dependencies. These optional tools enable additional features:
 | Tool | Enables |
 |---|---|
 | `fd` | file search (`/` and *Search files*) |
+| `gio` (GLib) | opening and revealing Linux filenames that are not valid UTF-8 |
 | `wl-copy`, `wl-paste` (wl-clipboard) | copying and pasting; `{clipboard}` in snippets needs wl-clipboard 2.3+ |
+| `timeout` (GNU coreutils, included on Omarchy) | expiring sensitive copies and classified `{clipboard}` reads |
 | `wtype` | pasting into the window you came from (snippets, clipboard, emoji) |
 | `qalc` (`libqalculate`) and `bwrap` (`bubblewrap`) | sandboxed units, currencies, dates and time zones; plain sums work without either |
 | `op` | 1Password (`1p`); needs the 1Password app and CLI integration |
@@ -70,7 +72,7 @@ Hyprland tiles new windows, so the Ask Claude window needs a float rule; see
 
 A key that a result's own action uses wins over moving. `Ctrl+P` is
 *favourite* on most results, `Ctrl+N` is *New project in this space…* on a
-herdr space, and `Ctrl+J` is *Join next meeting* on the agenda page. `Tab`
+herdr space, and `Ctrl+J` is *Review next meeting* on the agenda page. `Tab`
 lists the shortcuts of the selected result; `↑` `↓` always move.
 
 ![Launcher’s light-theme Actions popup showing editor, folder, and copy shortcuts for an example project](assets/actions.png)
@@ -134,6 +136,10 @@ Every answer has *Copy answer* and every code block its own *Copy*; you can
 also select text. `Ctrl+Shift+C` copies the last answer, `Ctrl+N` starts over,
 `Esc` closes it (the conversation stays until you start a new one).
 
+Claude Code keeps local session transcripts by default, subject to its own
+retention settings. Starting a new chat or restarting the shell does not
+delete those transcripts.
+
 It runs from a folder you choose (your home folder by default). Launcher
 configures Claude Code with Read, Grep and Glob, no Bash or MCP servers,
 and disables hooks, Chrome integration and auto-memory. It uses Claude's
@@ -151,11 +157,14 @@ o.window({ class = "^org.quickshell$", title = "^Ask Claude$" }, { float = true,
 ```
 
 **1Password.** Search metadata such as item titles, vault names, URLs and
-secondary labels is kept in memory. Launcher requests a field only when you
-choose to copy it. Copies are marked *sensitive* so Omarchy's clipboard
-history skips them, and Launcher attempts to clear an unchanged copy after
-30 seconds by default. This is not a guarantee against other clipboard
-readers. Launcher doesn't add these results to its own history.
+secondary labels is kept in memory. Launcher reads credential fields on
+demand and only copies the requested built-in password or username, not
+similarly named custom fields. Copies are marked *sensitive* so Omarchy's
+clipboard history skips them. Each copy expires after 30 seconds by default, even if
+Launcher exits or restarts, without clearing newer clipboard contents.
+Set the timeout to `0` to keep the copy until it is replaced. Other clipboard
+readers may still read it before it expires. Launcher doesn't add these
+results to its own history.
 
 **Your own commands.** Put a trusted executable in
 `~/.config/omarchy/launcher/commands/` and it shows up:
@@ -189,9 +198,11 @@ menu. Disable the relevant source if you do not want that integration.
 A script with `@launcher.needsConfirmation true` (`yes` or `1` work too, as
 does the Raycast spelling) first opens a form showing its path and arguments;
 choose **Run** or press `Ctrl+S`, `Esc` cancels. The confirmation expires
-after five minutes and can be used once. Editing or replacing a script
-invalidates an outstanding confirmation. A list script with the flag asks
-before its first search and then allows searches on that same version for five minutes.
+after five minutes and can be used once. Launcher rechecks the script before
+launching it from its installed path; confirmation is not an immutable
+snapshot. A list script with the flag asks before its first search and then
+allows searches on that version for five minutes. It resumes the query you
+were typing when it asked.
 
 ## Settings
 
@@ -295,7 +306,7 @@ Extra rows appear only when the matching plugin or tool is installed:
 - **Other plugins by the same author**, found by their id under
   `~/.config/omarchy/plugins/`: `jvdp.snag` (download a link as video, GIF or
   audio), `jvdp.awake` (stay awake for a while), `jvdp.clock` (today's agenda,
-  join the next meeting, refresh calendars), `jvdp.weather` (forecast),
+  review and join the next meeting, refresh calendars), `jvdp.weather` (forecast),
   `jvdp.netwatch` (block or unblock a domain, network monitor; it also needs
   its own system helper), `jvdp.meetings` (start or stop meeting notes) and
   Atmosphere (the `atmosphere` command or `jvdp.atmosphere`: lights, keyboard
@@ -306,6 +317,10 @@ Extra rows appear only when the matching plugin or tool is installed:
 The optional Netwatch *Block* and *Unblock* actions call its installed helper
 through `pkexec`, so polkit asks for authorization. Launcher itself runs as
 your desktop user.
+
+The Clock+ meeting preview shows the event, its time, and the destination
+host. Choose **Open meeting link** or press `Ctrl+S` to open that specific
+link. If the event or its link changed since the preview, review it again.
 
 ## How it works
 
@@ -369,6 +384,13 @@ omarchy plugin validate .
 The QML tests use Qt Quick Test. Use a disposable home and a fake backend
 for UI previews so no personal clipboard, vault, app history, or AI account
 is used.
+
+With Sway and wl-clipboard installed, run the clipboard integration tests in
+a private headless Wayland session (they never use your live clipboard):
+
+```bash
+LAUNCHER_TEST_WAYLAND=1 PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -p test_wayland_clipboard.py
+```
 
 ## License
 

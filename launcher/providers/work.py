@@ -6,6 +6,7 @@ import glob
 import json
 import os
 import re
+import threading
 import time
 
 from . import Provider, action, close, item, toast
@@ -153,37 +154,51 @@ class Projects(Provider):
     id = "projects"
     name = "Projects"
     prefix = "pj"
+    slow = True
 
     def __init__(self, ctx):
         super().__init__(ctx)
         self.items: list[dict] = []
         self.scanned = 0.0
+        self._roots = tuple(self.settings.get("projects.roots", []))
+        self._scan_lock = threading.Lock()
 
     def refresh(self):
-        if time.time() - self.scanned < 30 and self.items:
-            return
-        seen = set()
-        items = []
-        for pattern in self.settings.get("projects.roots", []):
-            for path in sorted(glob.glob(str(util.expand(pattern)))):
-                if not os.path.isdir(path) or path in seen or os.path.basename(path).startswith("."):
-                    continue
-                seen.add(path)
-                name = os.path.basename(path)
-                parent = os.path.basename(os.path.dirname(path))
-                is_git = os.path.isdir(os.path.join(path, ".git"))
-                items.append(item("projects", path, name, subtitle=util.tilde(path), icon="󰊢" if is_git else "󰉋",
-                                  accessory="Project", _keywords=[parent], _path=path))
-        self.items = items
-        self.scanned = time.time()
+        with self._scan_lock:
+            roots = tuple(self.settings.get("projects.roots", []))
+            if roots == self._roots and self.items and time.monotonic() - self.scanned < 30:
+                return
+            seen = set()
+            items = []
+            for pattern in roots:
+                for path in sorted(glob.glob(str(util.expand(pattern)))):
+                    if not os.path.isdir(path) or path in seen or os.path.basename(path).startswith("."):
+                        continue
+                    seen.add(path)
+                    name = os.path.basename(path)
+                    parent = os.path.basename(os.path.dirname(path))
+                    is_git = os.path.isdir(os.path.join(path, ".git"))
+                    items.append(item("projects", path, name, subtitle=util.tilde(path), icon="󰊢" if is_git else "󰉋",
+                                      accessory="Project", _keywords=[parent], _path=path))
+            self.items = items
+            self._roots = roots
+            self.scanned = time.monotonic()
 
-    def search(self, q, scoped):
-        return self.rank(q, self.items, minimum=1 if scoped else 500)
-
-    def browse(self):
+    def _current_items(self):
+        if self._roots != tuple(self.settings.get("projects.roots", [])):
+            self.refresh()
         return self.items
 
+    def search(self, q, scoped):
+        return self.rank(q, self._current_items(), minimum=1 if scoped else 500)
+
+    def browse(self):
+        return self._current_items()
+
     def resolve(self, item_id):
+        # Home/history resolution runs on the message loop; never glob there.
+        if self._roots != tuple(self.settings.get("projects.roots", [])):
+            return None
         for it in self.items:
             if it["id"] == item_id:
                 return it
@@ -197,7 +212,7 @@ class Projects(Provider):
             first = "terminal"
         order = [first] + [k for k in ("terminal", "editor", "files") if k != first]
         keys = {"terminal": "ctrl+t", "editor": "ctrl+e", "files": "ctrl+o"}
-        acts = [action("default", names[first][0], names[first][1])]
+        acts = [dict(action(first, names[first][0], names[first][1]), primary=True)]
         acts += [action(k, names[k][0], names[k][1], keys[k]) for k in order[1:]]
         acts.append(action("copy", "Copy path", "󰆏", "ctrl+shift+c"))
         return acts

@@ -82,6 +82,7 @@ class Server:
         self._write_lock = threading.Lock()
         self.current_seq = 0
         self.current_q = ""
+        self._list_guard = None
         self._query_generation = 0
         self._query_lock = threading.RLock()
         self.history = History()
@@ -224,14 +225,16 @@ class Server:
             return None, q
         return best[0], q[len(best[1]):].lstrip()
 
-    def query(self, seq: int, q: str, rerun: bool = False) -> None:
+    def query(self, seq: int, q: str, rerun: bool = False, list_guard=None) -> None:
         with self._query_lock:
             if rerun:
                 seq, q = self.current_seq, self.current_q
+                list_guard = self._list_guard
             elif seq < self.current_seq:
                 return
             self.current_seq = seq
             self.current_q = q = q[:MAX_QUERY]
+            self._list_guard = list_guard
             self._query_generation += 1
             generation = self._query_generation
             if not rerun:
@@ -239,11 +242,16 @@ class Server:
                 with self._items_lock:
                     self.items = {}
                 self.by_id["scripts"].leave_query()
+                self.by_id["plugins"].leave_query()
         self.settings.reload()
         if not q.strip():
             self._emit_results(seq, generation, self.home(), done=True)
             return
         target, rest = self.scope(q)
+        if list_guard is not None and (not isinstance(target, tuple) or Scripts.reference(target[1]) != list_guard):
+            self._emit_results(seq, generation, [], done=True,
+                               error="That list script or its prefix changed. Start a new search.")
+            return
         if target is not None:
             self._scoped(seq, generation, target, rest, rerun)
             return
@@ -400,7 +408,8 @@ class Server:
                 out.append(dict(it, section="Favourites", score=0))
         if mode == "favourites-recent":
             shown = set(favs)
-            for snap in self.history.recent(12):
+            recent = 0
+            for snap in self.history.recent(None):
                 if snap.get("id") in shown:
                     continue
                 current = self.find(snap["id"])
@@ -408,7 +417,8 @@ class Server:
                     continue
                 shown.add(snap["id"])
                 out.append(dict(current, section="Recent", score=0))
-                if len([o for o in out if o.get("section") == "Recent"]) >= 8:
+                recent += 1
+                if recent >= 8:
                     break
         # Fill the rest of the screen, so it never opens empty: the dock's
         # pinned apps, then a few things worth knowing the launcher does.
@@ -439,15 +449,17 @@ class Server:
                 "launcher:mode:onepassword", "launcher:mode:emoji", "launcher:settings"]
         return ids
 
-    def _emit_results(self, seq: int, generation: int, items: list[dict], done: bool) -> None:
+    def _emit_results(self, seq: int, generation: int, items: list[dict], done: bool, error=None) -> None:
         with self._query_lock:
             if generation != self._query_generation:
                 return
             items = self.remember(items)
             favs = self.settings.get("favourites", [])
             aliases_for = {v: k for k, v in self.settings.get("aliases", {}).items()}
-            self.emit({"op": "results", "seq": seq, "items": [public(it, favs, aliases_for) for it in items],
-                       "done": done})
+            msg = {"op": "results", "seq": seq, "items": [public(it, favs, aliases_for) for it in items], "done": done}
+            if error:
+                msg["error"] = error
+            self.emit(msg)
 
     # Acting -----------------------------------------------------------------
 
@@ -473,7 +485,7 @@ class Server:
         self.emit({"op": "actions", "seq": seq, "id": item_id, "selection": selection,
                    "actions": [{k: v for k, v in a.items() if not k.startswith("_")} for a in acts]})
 
-    def run(self, item_id: str, aid: str, arg, selection: str | None = None, request=None) -> None:
+    def run(self, item_id: str, aid: str, arg, selection: str | None = None, request=None, prompt=None) -> None:
         aid = aid or "default"
         with self._query_lock:
             paste_epoch = self._paste_epoch
@@ -484,7 +496,7 @@ class Server:
             self.emit({"op": "do", "request": request, "steps": [toast("That result is gone", True), refresh()]})
             return
         try:
-            steps = self._run(it, aid, arg, used_query)
+            steps = self._run(it, aid, arg, used_query, prompt)
         except util.ActionUnavailable as e:
             steps = [toast(str(e), True)]
         except Exception as e:
@@ -503,7 +515,7 @@ class Server:
             public_steps.append(st)
         self.emit({"op": "do", "request": request, "steps": public_steps})
 
-    def _run(self, it: dict, aid: str, arg, used_query: str = "") -> list[dict]:
+    def _run(self, it: dict, aid: str, arg, used_query: str = "", prompt=None) -> list[dict]:
         item_id = it["id"]
         if aid in COMMON_ACTIONS:
             with self.settings.transaction():
@@ -511,7 +523,7 @@ class Server:
         if item_id == "launcher:find-files":
             return [set_query(it["_query"])]
         # An item that takes an argument asks for it first.
-        if it.get("arg") and arg is None and aid == "default":
+        if it.get("arg") and arg is None and aid == "default" and not item_id.startswith("scripts:"):
             return [{"type": "arg", "item": item_id, "action": aid, "title": it["title"],
                      "placeholder": it["arg"].get("placeholder", "")}]
         p = self.by_id.get(item_id.split(":", 1)[0])
@@ -522,7 +534,7 @@ class Server:
             if (item_id, aid) != ("plugins:agenda", "join"):
                 return [toast("That action is no longer available", True)]
         with self.settings.transaction() if aid == "delete" else nullcontext():
-            steps = p.run(it, aid, arg)
+            steps = p.run(it, aid, arg, prompt=prompt) if p.id == "scripts" else p.run(it, aid, arg)
         if it.get("recordable", True) and any(s.get("type") in ("close", "launch-app", "detail") for s in steps):
             self._record(it, used_query)
         return steps
@@ -625,7 +637,8 @@ class Server:
                 self.settings.set_many({"aliases": aliases})
                 steps = [toast(f"Alias “{alias}” saved" if alias else "Alias removed"), set_query(alias)]
             else:
-                owner = {"snippet": "snippets", "quicklink": "quicklinks", "confirm-script": "scripts"}.get(form_id.split(":", 1)[0], "launcher")
+                owner = {"snippet": "snippets", "quicklink": "quicklinks", "confirm-script": "scripts",
+                         "confirm-meeting": "plugins"}.get(form_id.split(":", 1)[0], "launcher")
                 provider = self.by_id[owner]
                 steps = (provider.submit(form_id, values if isinstance(values, dict) else {}) if self.enabled(provider)
                          else [toast("That source is disabled", True)])
@@ -644,15 +657,17 @@ class Server:
             self.by_id["apps"].set_apps(msg.get("apps") or [])
         elif op == "open":
             self._forget_pastes()
+            self.by_id["plugins"].leave_query()
             self.refresh_all()
         elif op == "query":
-            self.query(int(msg.get("seq") or 0), str(msg.get("q") or ""))
+            self.query(int(msg.get("seq") or 0), str(msg.get("q") or ""), list_guard=msg.get("listScript"))
         elif op == "actions":
             self.actions(int(msg.get("seq") or 0), str(msg.get("id") or ""), msg.get("selection"))
         elif op == "run":
             # Runs can block (op, az, pactl); keep reading queries meanwhile.
             threading.Thread(target=self.run, args=(str(msg.get("id") or ""), str(msg.get("action") or "default"),
-                                                    msg.get("arg"), msg.get("selection"), msg.get("request")), daemon=True).start()
+                                                    msg.get("arg"), msg.get("selection"), msg.get("request"),
+                                                    msg.get("prompt")), daemon=True).start()
         elif op == "submit":
             # A confirmed script can run for up to 30 s; keep reading queries meanwhile.
             threading.Thread(target=self.submit, args=(str(msg.get("form") or ""), msg.get("values") or {}, msg.get("request")),

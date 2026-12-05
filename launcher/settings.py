@@ -131,13 +131,17 @@ class Settings:
         d["sources"] = copy.deepcopy(self.source_defaults)
         return d
 
+    def _stamp(self):
+        try:
+            st = os.stat(self.path)
+        except FileNotFoundError:
+            return None
+        return st.st_dev, st.st_ino, st.st_mtime_ns, st.st_ctime_ns, st.st_size
+
     def reload(self, force: bool = False, *, for_write: bool = False) -> None:
         with self._lock:
             try:
-                st = os.stat(self.path)
-                stamp = (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size)
-            except FileNotFoundError:
-                stamp = None
+                stamp = self._stamp()
             except OSError:
                 if for_write:
                     raise
@@ -178,8 +182,16 @@ class Settings:
 
     def set_many(self, values: dict) -> None:
         """Set dotted keys and save. Values equal to the default are dropped."""
+        self.update(lambda: values)
+
+    def update(self, build) -> None:
+        """Validate and build a change using the same snapshot used for saving."""
         with self._lock:
             self.reload(for_write=True)
+            expected_stamp = self._mtime
+            values = build()
+            if not values:
+                return
             raw = copy.deepcopy(self.raw)
             for dotted, value in values.items():
                 node = raw
@@ -190,10 +202,13 @@ class Settings:
                     node = node[part]
                 node[parts[-1]] = value
             raw = _prune(_clean(raw), self.defaults())
-            self._write(raw)
+            def check_snapshot():
+                if self._stamp() != expected_stamp:
+                    raise ValueError("Settings changed while you were saving. Reopen the form and try again.")
+            self._write(raw, before_replace=check_snapshot)
 
-    def _write(self, raw: dict) -> None:
-        write_private_json(self.path, raw, indent=2)
+    def _write(self, raw: dict, *, before_replace=None) -> None:
+        write_private_json(self.path, raw, indent=2, before_replace=before_replace)
         self._mtime = object()
         self.raw = raw
         self.data = _merge(self.defaults(), raw)

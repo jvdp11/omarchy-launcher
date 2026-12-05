@@ -72,6 +72,7 @@ Item {
   property string page: "list"          // list | detail | form
   property string filterText: ""
   onFilterTextChanged: if (filterInput.text !== filterText) filterInput.text = filterText
+  property var listScriptGuard: null
   property var results: []
   property int selectedIndex: 0
   property int seq: 0
@@ -84,6 +85,9 @@ Item {
   property int viewGeneration: 0
   readonly property string currentRequest: viewGeneration + ":" + seq
   readonly property string submitRequest: currentRequest + ":submit"
+  property string runRequest: ""
+  property int runSerial: 0
+  onCurrentRequestChanged: runRequest = ""
 
   // An item asking for its argument ("Search GitHub for…").
   property var argItem: null            // {item, action, title, placeholder}
@@ -174,10 +178,11 @@ Item {
   function send(obj) {
     if (!backend.running) return false
     if (obj.op === "run") {
-      if (root.submitting) return false
-      obj.request = root.currentRequest
+      if (root.submitting || root.runRequest) return false
+      root.runRequest = root.currentRequest + ":run:" + (++root.runSerial)
+      obj.request = root.runRequest
     } else if (obj.op === "submit") {
-      if (root.submitting) return false
+      if (root.submitting || root.runRequest) return false
       obj.request = root.submitRequest
       root.submitting = true
     }
@@ -269,6 +274,7 @@ Item {
       }
     } else if (msg.op === "results") {
       if (!resultContext.browsing || msg.seq !== root.seq) return
+      if (msg.error) root.showToast(msg.error, true)
       var items = msg.items || []
       // An empty streaming acknowledgement isn't a new page. Keep the
       // previous rows in place briefly, without giving them a current token.
@@ -298,7 +304,10 @@ Item {
       if (root.submitting && msg.request === root.submitRequest) {
         root.submitting = false
         root.perform(msg.steps || [])
-      } else if (!root.submitting && msg.request === root.currentRequest) root.perform(msg.steps || [])
+      } else if (root.runRequest && msg.request === root.runRequest) {
+        root.runRequest = ""
+        root.perform(msg.steps || [])
+      }
     } else if (msg.op === "chat") {
       chatWindow.onBackend(msg)
     } else if (msg.op === "paste-ready") {
@@ -338,9 +347,12 @@ Item {
     }
   }
 
-  function setFilter(text) {
+  function setFilter(text, listScript) {
     root.filterText = String(text || "").slice(0, 4096)
-    if (!root.argItem) root.search()
+    if (!root.argItem) {
+      root.listScriptGuard = listScript || null
+      root.search()
+    }
   }
 
   function search() {
@@ -348,7 +360,7 @@ Item {
     root.seq += 1
     root.actionsOpen = false
     root.searching = true
-    root.send({ op: "query", seq: root.seq, q: root.filterText })
+    root.send({ op: "query", seq: root.seq, q: root.filterText, listScript: root.listScriptGuard })
   }
 
   Timer {
@@ -373,7 +385,7 @@ Item {
     if (!root.opened || root.page !== "list") return
     if (root.argItem) {
       root.send({ op: "run", id: root.argItem.item, action: root.argItem.action,
-                  arg: root.filterText, selection: root.argItem.selection })
+                  arg: root.filterText, selection: root.argItem.selection, prompt: root.argItem.prompt })
       return
     }
     var it = root.selected
@@ -417,7 +429,10 @@ Item {
       } else if (st.type === "query") {
         root.leavePage()
         root.argItem = null
-        root.setFilter(st.q)
+        root.setFilter(st.q, st.listScript)
+      } else if (st.type === "arg-done" && root.argItem) {
+        root.argItem = null
+        root.setFilter(root.queryBeforeArg)
       } else if (st.type === "refresh") {
         if (root.page === "list") root.search()
       } else if (st.type === "chat") {
@@ -437,7 +452,7 @@ Item {
         root.viewGeneration++
         root.actionsOpen = false
         if (!root.argItem) root.queryBeforeArg = root.filterText
-        root.argItem = { item: st.item, action: st.action || "default", selection: st.selection,
+        root.argItem = { item: st.item, action: st.action || "default", selection: st.selection, prompt: st.prompt,
                          title: st.title || "", placeholder: st.placeholder || "" }
         root.filterText = ""
       }
@@ -470,6 +485,10 @@ Item {
   }
 
   function enterPage(name) {
+    if (root.argItem) {
+      root.argItem = null
+      root.filterText = root.queryBeforeArg
+    }
     if (root.page === "list") root.queryBeforePage = root.filterText
     root.viewGeneration++
     root.page = name
@@ -497,6 +516,10 @@ Item {
 
   function back() {
     if (root.actionsOpen) { root.actionsOpen = false; return }
+    if (root.page === "form" && root.form?.backToDetail && root.detail) {
+      root.enterPage("detail")
+      return
+    }
     if (root.page !== "list") { root.leavePage(); root.search(); return }
     if (root.argItem) {
       root.argItem = null
@@ -554,7 +577,7 @@ Item {
   }
 
   function openSettings() {
-    if (!root.opened || root.submitting || root.showingSettings) return
+    if (!root.opened || root.submitting || root.runRequest || root.showingSettings) return
     resultContext.pending = null
     root.actionsOpen = false
     if (!root.send({ op: "run", id: "launcher:settings", action: "default", arg: null }))
@@ -562,6 +585,10 @@ Item {
   }
 
   function handleKey(event) {
+    if (event.isAutoRepeat && (event.key === Qt.Key_Return || event.key === Qt.Key_Enter)) {
+      event.accepted = true
+      return
+    }
     if (event.key === Qt.Key_Comma && event.modifiers === Qt.ControlModifier) {
       root.openSettings()
       event.accepted = true
@@ -592,7 +619,9 @@ Item {
       if (!resultContext.defer(function() { root.toggleActions() })) root.toggleActions()
     } else if (root.page === "form") {
       if ((event.modifiers & Qt.ControlModifier) &&
-          (event.key === Qt.Key_S || event.key === Qt.Key_Return || event.key === Qt.Key_Enter)) formView.submit()
+          (event.key === Qt.Key_S || event.key === Qt.Key_Return || event.key === Qt.Key_Enter)) {
+        if (!event.isAutoRepeat) formView.submit()
+      }
       else return
     } else if (root.page === "detail") {
       var hitD = root.actionForShortcut(sc)

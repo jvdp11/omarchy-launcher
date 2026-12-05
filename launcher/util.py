@@ -39,7 +39,7 @@ def read_bounded(path, limit=MAX_JSON) -> bytes:
         return data
 
 
-def write_private_json(path, data, *, indent=None) -> None:
+def write_private_json(path, data, *, indent=None, before_replace=None) -> None:
     directory = Path(path).parent
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=directory, prefix=f".{Path(path).name}.")
@@ -50,6 +50,8 @@ def write_private_json(path, data, *, indent=None) -> None:
                 f.write("\n")
             if f.tell() > MAX_JSON:
                 raise ValueError("File exceeds size limit")
+        if before_replace is not None:
+            before_replace()
         os.replace(tmp, path)
     finally:
         Path(tmp).unlink(missing_ok=True)
@@ -94,7 +96,7 @@ class ActionUnavailable(RuntimeError):
     """A desktop helper failed to start or complete the requested action."""
 
 
-def _limited_output(proc, timeout: float, limit: int) -> tuple[str, str]:
+def _limited_output(proc, timeout: float, limit: int, filesystem_stdout: bool) -> tuple[str, str]:
     deadline = time.monotonic() + timeout
     buffers = [bytearray(), bytearray()]
     remaining = limit
@@ -115,23 +117,26 @@ def _limited_output(proc, timeout: float, limit: int) -> tuple[str, str]:
                     raise OutputLimitExceeded(f"Output exceeded {limit} bytes")
                 buffers[key.data].extend(data)
         proc.wait(timeout=max(0, deadline - time.monotonic()))
-    return tuple(buf.decode("utf-8", "replace") for buf in buffers)
+    stdout, stderr = buffers
+    return (os.fsdecode(bytes(stdout)) if filesystem_stdout else stdout.decode("utf-8", "replace"),
+            stderr.decode("utf-8", "replace"))
 
 
 def communicate(argv: list[str], timeout: float, cwd: str | None = None,
-                env: dict | None = None, *, max_output: int = MAX_OUTPUT) -> tuple[int, str, str]:
+                env: dict | None = None, *, max_output: int = MAX_OUTPUT,
+                filesystem_stdout: bool = False) -> tuple[int, str, str]:
     """(returncode, stdout, stderr). On a timeout the whole process group goes, not
     just the direct child: `a | b` in a shell would otherwise leave `a` running.
-    Output that isn't valid UTF-8 is decoded with replacement characters."""
+    Invalid text is replaced unless stdout is a stream of filesystem names."""
     proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                             cwd=cwd, env=env, start_new_session=True)
-    return collect_output(proc, timeout, max_output)
+    return collect_output(proc, timeout, max_output, filesystem_stdout=filesystem_stdout)
 
 
-def collect_output(proc, timeout: float, max_output: int) -> tuple[int, str, str]:
+def collect_output(proc, timeout: float, max_output: int, *, filesystem_stdout: bool = False) -> tuple[int, str, str]:
     """Collect a child started in its own process group."""
     try:
-        out, err = _limited_output(proc, timeout, max_output)
+        out, err = _limited_output(proc, timeout, max_output, filesystem_stdout)
     except (subprocess.TimeoutExpired, OutputLimitExceeded, OSError):
         kill_group(proc)
         proc.wait(timeout=1)
@@ -247,11 +252,13 @@ def notify(title: str, body: str = "", icon: str = "") -> None:
         pass
 
 
-def copy(text: str, sensitive: bool = False) -> bool:
+def copy(text: str, sensitive: bool = False, *, expires_in: int = 0) -> bool:
     """Put text on the clipboard. Sensitive text is kept out of Omarchy's history."""
-    argv = ["wl-copy", "--type", "text/plain"]
     if sensitive:
-        argv.append("--sensitive")
+        from .clipboard_owner import publish
+        publish(text, expires_in)
+        return True
+    argv = ["wl-copy", "--type", "text/plain"]
     try:
         subprocess.run(argv, input=text, text=True, timeout=3, start_new_session=True, check=True,
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -273,31 +280,7 @@ def prepare_paste(text: str, sensitive: bool = False) -> None:
     """Prepare a copy after dismissal; only the overlay may send the paste key."""
     if not have("wtype"):
         raise ActionUnavailable("Pasting requires wtype")
-    copy(text, sensitive=sensitive)
     if sensitive:
-        clear_clipboard_after(1, text)
-
-
-def clear_clipboard_after(seconds: int, secret: str) -> None:
-    """Empty the clipboard after a while, if it still holds the secret.
-
-    Done here, in the backend, so nothing about the secret (not even a hash)
-    ends up in another process's arguments, where `ps` would show it.
-    """
-    if seconds <= 0:
-        return
-    import hashlib
-    import hmac
-    digest = hashlib.sha256(secret.encode()).digest()
-
-    def check():
-        current = run(["wl-paste", "--no-newline", "--type", "text/plain"], timeout=3)
-        if current and hmac.compare_digest(hashlib.sha256(current.encode()).digest(), digest):
-            try:
-                spawn(["wl-copy", "--clear"])
-            except ActionUnavailable:
-                notify("Launcher", "Could not clear the clipboard")
-
-    t = threading.Timer(seconds, check)
-    t.daemon = True
-    t.start()
+        copy(text, sensitive=True, expires_in=1)
+    else:
+        copy(text)

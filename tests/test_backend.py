@@ -242,19 +242,105 @@ class SecurityTest(unittest.TestCase):
                     self.assertTrue("start_new_session=True" in call or inside_op_run,
                                     f"{name}: {call.splitlines()[0]}")
 
-    def test_secret_never_in_argv(self):
+    def test_secret_only_reaches_supervisor_stdin(self):
+        from unittest import mock
+        from launcher import clipboard_owner, util
+        value = "example token\n"
+        proc = mock.Mock()
+
+        def start(argv, *, stdin, **kwargs):
+            self.assertEqual(argv[1:-1], ["-B", "-m", "launcher.clipboard_owner", "30"])
+            self.assertNotIn(value, " ".join(argv))
+            self.assertTrue(kwargs["start_new_session"])
+            self.assertEqual(stdin.read(), value.encode())
+            return proc
+
+        r, w = os.pipe()
+        with os.fdopen(r, "rb") as proc.stdout, os.fdopen(w, "wb") as writer, \
+                mock.patch.object(util, "have", return_value=True), \
+                mock.patch.object(util.subprocess, "Popen", side_effect=start), \
+                mock.patch.object(util.threading, "Thread") as reaper:
+            writer.write(clipboard_owner.READY)
+            writer.flush()
+            self.assertTrue(util.copy(value, sensitive=True, expires_in=30))
+            reaper.assert_called_once_with(target=proc.wait, daemon=True)
+
+    def test_owner_checks_only_mime_types_and_counts_after_publication(self):
+        from unittest import mock
+        from launcher import clipboard_owner, util
+        proc = mock.Mock(**{"poll.return_value": None})
+        observed = []
+
+        def start(argv, **kwargs):
+            marker = argv[-1]
+            self.assertEqual(argv[:-1], ["timeout", "--kill-after=1s", "4s",
+                                         "wl-copy", "--foreground", "--sensitive", "--type"])
+            self.assertTrue(marker.startswith("text/x-launcher-"))
+            self.assertTrue(kwargs["start_new_session"])
+            observed.append(marker)
+            return proc
+
+        def types(argv, **kwargs):
+            self.assertEqual(argv, ["wl-paste", "--list-types"])
+            clock.return_value = 2.9
+            return "text/plain\n" + observed[-1] + "\n"
+
+        with tempfile.TemporaryDirectory() as runtime, mock.patch.dict(os.environ, XDG_RUNTIME_DIR=runtime), \
+                mock.patch.object(util.subprocess, "Popen", side_effect=start), \
+                mock.patch.object(util, "run", side_effect=types), \
+                mock.patch.object(clipboard_owner.time, "monotonic", return_value=0) as clock, \
+                mock.patch.object(clipboard_owner.sys, "stdout", mock.Mock(**{"fileno.return_value": 1})), \
+                mock.patch.object(clipboard_owner.os, "write", side_effect=BrokenPipeError), \
+                mock.patch.object(util, "kill_group") as kill:
+            for _ in range(2):
+                clock.return_value = 0
+                clipboard_owner._serve(1, 3)
+            self.assertNotEqual(*observed)
+            self.assertEqual(proc.wait.call_args_list, [mock.call(timeout=1)] * 4)
+            self.assertEqual(kill.call_count, 2)
+
+    def test_unconfirmed_sensitive_copy_removes_spool_and_stops_its_owner(self):
+        from unittest import mock
+        from launcher import clipboard_owner, util
+        proc = mock.Mock(**{"poll.return_value": None})
+
+        def start(argv, *, env, **kwargs):
+            with open(os.path.join(env["TMPDIR"], "partial-buffer"), "w", encoding="utf-8") as f:
+                f.write("not published")
+            return proc
+
+        def types(*args, **kwargs):
+            clock.return_value = 4
+            return "text/plain\n"  # not the selection just created
+
+        with tempfile.TemporaryDirectory() as runtime, mock.patch.dict(os.environ, XDG_RUNTIME_DIR=runtime), \
+                mock.patch.object(util.subprocess, "Popen", side_effect=start), \
+                mock.patch.object(util, "run", side_effect=types), \
+                mock.patch.object(util.time, "monotonic", return_value=0) as clock, \
+                mock.patch.object(util, "kill_group") as kill:
+            clipboard_owner._serve(30, 3)
+            kill.assert_called_once_with(proc)
+            proc.wait.assert_called_once()
+            self.assertEqual(os.listdir(runtime), [])
+
+    def test_expiring_copy_does_not_replace_clipboard_without_prerequisites(self):
         from unittest import mock
         from launcher import util
-        calls = []
-        with mock.patch.object(util, "spawn", lambda argv, **k: calls.append(argv)), \
-                mock.patch.object(util, "run", lambda argv, **k: "hunter2"), \
-                mock.patch("threading.Timer") as timer:
-            util.clear_clipboard_after(30, "hunter2")
-            timer.call_args[0][1]()          # fire the timer now
-        import hashlib
-        digest = hashlib.sha256(b"hunter2").hexdigest()
-        self.assertEqual(calls, [["wl-copy", "--clear"]])
-        self.assertFalse(any("hunter2" in a or digest in a for argv in calls for a in argv))
+        with mock.patch.object(util, "have", side_effect=lambda command: command != "wl-paste"), \
+                mock.patch.object(util.subprocess, "Popen") as start:
+            with self.assertRaises(util.ActionUnavailable):
+                util.copy("not published", sensitive=True, expires_in=30)
+            start.assert_not_called()
+
+    def test_zero_disables_expiry_and_sensitive_paste_expires(self):
+        from unittest import mock
+        from launcher import clipboard_owner, util
+        with mock.patch.object(clipboard_owner, "publish") as publish:
+            self.assertTrue(util.copy("demo", sensitive=True, expires_in=0))
+            publish.assert_called_once_with("demo", 0)
+        with mock.patch.object(util, "have", return_value=True), mock.patch.object(util, "copy") as copy:
+            util.prepare_paste("demo", sensitive=True)
+            copy.assert_called_once_with("demo", sensitive=True, expires_in=1)
 
     def test_onepassword_items_are_not_recorded(self):
         from launcher.state import History
@@ -304,7 +390,8 @@ class ReviewRegressionTest(unittest.TestCase):
         provider = scripts.Scripts(_Ctx())
         script = self.script(args=[{"placeholder": "Value"}])
         with mock.patch.object(util, "spawn") as spawn:
-            form_id = provider.run(script, "default", "a; echo unsafe")[0]["form"]["id"]
+            prompt = provider.run(script, "default", None)[0]["prompt"]
+            form_id = provider.run(script, "default", "a; echo unsafe", prompt)[0]["form"]["id"]
             spawn.assert_not_called()
             provider.submit(form_id, {})
             spawn.assert_called_once_with([self._tmp.name + "/demo", "a; echo unsafe"], cwd=self._tmp.name)
@@ -324,12 +411,14 @@ class ReviewRegressionTest(unittest.TestCase):
         provider = scripts.Scripts(_Ctx())
         from launcher import util
         script = self.script(mode="list")
-        with mock.patch.object(util, "communicate", return_value=(0, "", "")) as run:
-            self.assertTrue(provider.list_search(script, "query"))
+        with mock.patch.object(util, "communicate", return_value=(0, "", "")) as run, \
+                mock.patch.object(provider.ctx, "scope", return_value=(("script", script), "Query"), create=True):
+            selection = provider.list_search(script, "Query")[0]
             run.assert_not_called()
-            form_id = provider.run(script, "default", None)[0]["form"]["id"]
-            self.assertEqual(provider.submit(form_id, {})[0]["type"], "query")
-            provider.list_search(script, "query")
+            form_id = provider.run(selection, "default", None)[0]["form"]["id"]
+            self.assertEqual(provider.submit(form_id, {})[0],
+                             {"type": "query", "q": "demo Query", "listScript": provider.reference(selection)})
+            provider.list_search(script, "Query")
             run.assert_called_once()
 
     def test_clipboard_snapshot_survives_history_reordering(self):
@@ -394,11 +483,18 @@ class FixesTest(unittest.TestCase):
             it = dict(id="scripts:" + path, title="Two", icon="", _path=path, _dir=d, _mode="silent",
                       _args=[{"placeholder": "A"}, {"placeholder": "B"}], _confirm=False, _prefix="")
             provider = scripts.Scripts(_Ctx())
-            self.assertEqual(provider.run(it, "default", "first")[0]["type"], "arg")
-            provider.pending_args.clear()          # what a new search does (Server.query)
+            prompt1 = provider.run(it, "default", None)[0]["prompt"]
+            cancelled = provider.run(it, "default", "first", prompt1)[0]["prompt"]
+            provider.leave_query()
             with mock.patch.object(util, "spawn") as spawn:
-                self.assertEqual(provider.run(it, "default", "new")[0]["type"], "arg")
-                provider.run(it, "default", "second")
+                prompt1 = provider.run(it, "default", None)[0]["prompt"]
+                self.assertEqual(provider.run(it, "default", "old", cancelled), [])
+                prompt2 = provider.run(it, "default", "new", prompt1)[0]["prompt"]
+                self.assertEqual(provider.run(it, "default", "new", prompt1), [])
+                self.assertTrue(provider.run(it, "default", "", prompt2)[0]["error"])
+                spawn.assert_not_called()
+                provider.run(it, "default", "second", prompt2)
+                self.assertEqual(provider.run(it, "default", "second", prompt2), [])
                 spawn.assert_called_once_with([path, "new", "second"], cwd=d)
 
     def test_snippets_get_stable_ids_and_favourites_follow(self):

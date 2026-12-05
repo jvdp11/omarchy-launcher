@@ -4,18 +4,23 @@ installed: Snag, Awake, Atmosphere, Netwatch, Clock+ and Weather+."""
 from __future__ import annotations
 
 import datetime
+import ipaddress
 import json
 import math
 import os
 import re
+import secrets
+import threading
+import time
+import urllib.parse
 
-from . import Provider, action, close, detail, item, toast
+from . import Provider, action, close, detail, form, item, toast
 from .. import util
 
 PLUGINS = util.HOME / ".config/omarchy/plugins"
 ATMOSPHERE_EFFECTS = ["static", "gradient", "wave", "breathe", "aurora", "sparkle", "comet", "fire", "pulse"]
 KEYBOARD_EFFECTS = ["static", "gradient", "wave", "breathe", "aurora", "sparkle", "ripple", "trail"]
-DOMAIN = re.compile(r"^(?=.{1,253}$)([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$")
+DOMAIN = re.compile(r"(?=.{1,253}\Z)([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}")
 
 
 def installed(plugin_id: str) -> bool:
@@ -35,6 +40,17 @@ class Plugins(Provider):
     id = "plugins"
     name = "Plugin commands"
     description = "Snag, Awake, Atmosphere, Netwatch, Clock+, Weather+"
+
+    def __init__(self, ctx):
+        super().__init__(ctx)
+        self._meeting_lock = threading.Lock()
+        self._meetings = {}
+        self._meeting_epoch = 0
+
+    def leave_query(self):
+        with self._meeting_lock:
+            self._meetings.clear()
+            self._meeting_epoch += 1
 
     def _commands(self) -> list[dict]:
         out = []
@@ -95,8 +111,9 @@ class Plugins(Provider):
             out += [
                 cmd("agenda", "Today's agenda", "Clock+ · calendar events", "󰃭", None,
                     ["calendar", "agenda", "meetings", "events", "today", "clock"], run="agenda", plugin="Clock+"),
-                cmd("join", "Join next meeting", "Clock+ · opens the meeting link", "󰤙", None,
-                    ["meeting", "teams", "join", "call", "zoom", "meet"], run="join", plugin="Clock+"),
+                dict(cmd("join", "Review next meeting", "Clock+ · check the event and link before joining", "󰤙", None,
+                         ["meeting", "teams", "join", "call", "zoom", "meet"], run="join", plugin="Clock+"),
+                     recordable=False),
                 cmd("clock-refresh", "Refresh calendars", "Clock+", "󰑓",
                     ["omarchy-shell", "jvdp.clock", "refresh"], ["calendar", "refresh", "sync"], plugin="Clock+"),
             ]
@@ -134,6 +151,8 @@ class Plugins(Provider):
         return None
 
     def actions(self, it):
+        if it.get("_run") == "join":
+            return [action("default", "Review meeting", "󰤙")]
         return [action("default", "Run", "󰘳")]
 
     def run(self, it, aid, arg):
@@ -155,7 +174,7 @@ class Plugins(Provider):
         elif what in ("nw-block", "nw-unblock"):
             domain = arg.strip() if isinstance(arg, str) else ""
             domain = domain.lower().removeprefix("https://").removeprefix("http://").split("/")[0]
-            if not DOMAIN.match(domain):
+            if not DOMAIN.fullmatch(domain):
                 return [toast("That isn't a domain name", True)]
             if not installed("jvdp.netwatch") or not os.path.isfile("/usr/local/lib/omarchy-netwatch/netwatch-block"):
                 return [toast("The Netwatch helper is no longer available", True)]
@@ -163,14 +182,48 @@ class Plugins(Provider):
                         "block" if what == "nw-block" else "unblock", domain])
         elif what == "agenda":
             return [detail("Today's agenda", agenda_text(), icon="󰃭",
-                           actions=[action("join", "Join next meeting", "󰤙", "ctrl+j")])]
+                           actions=[action("join", "Review next meeting", "󰤙", "ctrl+j")])]
         elif what == "join":
-            ev = next_meeting()
-            if not ev:
-                return [toast("No meeting with a link coming up", True)]
-            util.open_target(ev["url"])
+            return self._review_meeting(from_agenda=aid == "join")
         else:
             util.spawn(it["_argv"])
+        return [close()]
+
+    def _review_meeting(self, *, from_agenda):
+        with self._meeting_lock:
+            epoch = self._meeting_epoch
+        event = min(upcoming_meetings(), key=lambda e: e["start"], default=None)
+        if event is None:
+            return [toast("No meeting with a usable link coming up", True)]
+        token = secrets.token_urlsafe(24)
+        with self._meeting_lock:
+            if epoch != self._meeting_epoch:
+                return []
+            now = time.monotonic()
+            self._meetings = {key: value for key, value in self._meetings.items() if value[1] > now}
+            if len(self._meetings) >= 16:
+                self._meetings.pop(next(iter(self._meetings)))
+            self._meetings[token] = (meeting_reference(event), now + 120)
+        title = " ".join(str(event.get("title") or "(untitled)").split())[:160]
+        when = datetime.datetime.fromtimestamp(event["start"]).strftime("%a %d %b, %H:%M")
+        step = form("confirm-meeting:" + token, "Review meeting link", [
+            {"type": "info", "label": "Meeting: " + title, "hint": when},
+            {"type": "info", "label": "Opens: " + meeting_host(event["url"])},
+        ], submit="Open meeting link", icon="󰤙")
+        if from_agenda:
+            step["form"]["backToDetail"] = True
+        return [step]
+
+    def submit(self, form_id, values):
+        token = form_id.partition(":")[2]
+        with self._meeting_lock:
+            pending = self._meetings.pop(token, None)
+        if pending is None or pending[1] <= time.monotonic() or not installed("jvdp.clock"):
+            return [toast("Meeting preview expired; open it again", True)]
+        reference, _ = pending
+        if not any(meeting_reference(e) == reference for e in upcoming_meetings()):
+            return [toast("That meeting or its link changed; review it again", True)]
+        util.open_target(reference[-1])
         return [close()]
 
 
@@ -219,10 +272,35 @@ def agenda_text() -> str:
     return "\n".join(rows)
 
 
-def next_meeting() -> dict | None:
+def meeting_reference(event):
+    return (event.get("id"), event["start"], event["end"], event.get("title"), event.get("calendar"), event["url"])
+
+
+def meeting_host(url):
+    if not util.is_http_url(url):
+        return ""
+    parsed = urllib.parse.urlsplit(url)
+    if not re.fullmatch(r"[a-zA-Z0-9.:\[\]-]+", parsed.netloc):
+        return ""
+    if "[" in parsed.netloc and not re.fullmatch(r"\[[0-9a-fA-F:.]+\](?::[0-9]+)?", parsed.netloc):
+        return ""
+    host = parsed.hostname.rstrip(".")
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        # Browsers interpret numeric final labels as IPv4, including forms
+        # such as abbreviated, hexadecimal and octal addresses.
+        last = host.rsplit(".", 1)[-1]
+        if (len(host) > 253 or not re.fullmatch(r"[a-z0-9-]{1,63}(?:\.[a-z0-9-]{1,63})*\.?", parsed.hostname)
+                or re.fullmatch(r"[0-9]+|0x[0-9a-f]*", last, flags=re.I)):
+            return ""
+        host = parsed.hostname
+    else:
+        host = f"[{address.compressed}]" if address.version == 6 else str(address)
+    return host + (f":{parsed.port}" if parsed.port is not None else "")
+
+
+def upcoming_meetings() -> list[dict]:
     now = datetime.datetime.now().timestamp()
-    # Calendar data comes from outside: only open web links.
-    upcoming = [e for e in _events() if util.is_http_url(e.get("url")) and not e.get("all_day")
-                and e.get("end", 0) > now and e.get("start", 0) < now + 12 * 3600]
-    upcoming.sort(key=lambda e: e["start"])
-    return upcoming[0] if upcoming else None
+    return [event for event in _events() if not event.get("all_day") and event["end"] > now
+            and event["start"] < now + 12 * 3600 and meeting_host(event.get("url"))]

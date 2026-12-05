@@ -179,6 +179,23 @@ class Builtin(Provider):
         return form("sources", "Search sources", fields, icon="󰍉")
 
     def submit(self, form_id, values):
+        if form_id not in ("settings", "sources"):
+            return [close()]
+        try:
+            self.settings.update(lambda: self._form_changes(form_id, values))
+        except ValueError as e:
+            return [toast(str(e), True)]
+        return [toast("Saved"), set_query("")]
+
+    def _form_changes(self, form_id, values):
+        form_data = self.settings_form() if form_id == "settings" else self.sources_form()
+        fields = {f["key"]: f for f in form_data["form"]["fields"] if "key" in f}
+        original = values.get("_original")
+        if isinstance(original, dict):
+            conflict = next((fields[key]["label"] for key, old in original.items()
+                             if key in values and key in fields and old != fields[key]["value"]), None)
+            if conflict:
+                raise ValueError(f"{conflict} changed since you opened this form. Reopen it and try again.")
         if form_id == "sources":
             out = {}
             for key, value in values.items():
@@ -191,12 +208,11 @@ class Builtin(Provider):
                     out[f"sources.{parts[1]}.global"] = value == "global"
                 elif parts[2] == "prefix" and isinstance(value, str):
                     out[key] = value.strip()
-            self.settings.set_many(out)
-            return [toast("Saved"), set_query("")]
+            return out
         if form_id == "settings":
             out = {}
             fallbacks = set(self.settings.get("general.fallbacks", []))
-            fields = {f["key"]: f for f in self.settings_form()["form"]["fields"] if "key" in f}
+            update_fallbacks = False
             for key, value in values.items():
                 f = fields.get(key)
                 if not f:
@@ -204,6 +220,7 @@ class Builtin(Provider):
                 if key.startswith("fallback."):
                     if type(value) is bool:
                         (fallbacks.add if value else fallbacks.discard)(key.partition(".")[2])
+                        update_fallbacks = True
                     continue
                 if key in ("files.roots", "files.exclude", "projects.roots", "manual.files"):
                     if not isinstance(value, str):
@@ -221,10 +238,9 @@ class Builtin(Provider):
                 elif f["type"] == "text" and not isinstance(value, str):
                     continue
                 out[key] = value
-            out["general.fallbacks"] = [k for k, _ in FALLBACKS if k in fallbacks]
-            self.settings.set_many(out)
-            return [toast("Saved"), set_query("")]
-        return [close()]
+            if update_fallbacks:
+                out["general.fallbacks"] = [k for k, _ in FALLBACKS if k in fallbacks]
+            return out
 
 
 _MODE_ICONS = {"files": "󰈔", "clipboard": "󰅍", "emoji": "󰞅", "shell": "󰆍", "web": "󰖟", "calc": "󰃬",
